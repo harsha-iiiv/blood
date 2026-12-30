@@ -318,6 +318,13 @@ pub fn sign(header: Header, claims: Claims, key: SigningKey) -> str needs { cryp
     }
 }
 
+/// Validates that a `T: std.Json` payload serialized to one strict RFC 8259 JSON object with no
+/// duplicate top-level member names ([[Error.PayloadNotObject]] for non-objects).
+@cold
+priv fn validate_typed_payload(payload_json: [u8]) fails { Error } {
+    validate_raw_json_object(payload_json, .Payload, Limits.default().max_payload_fields)?
+}
+
 @cold
 priv fn sign_typed_large_into<T: std.Json>(
     header: Header,
@@ -330,9 +337,7 @@ priv fn sign_typed_large_into<T: std.Json>(
         let pay_stack: [u8; 2048] = [0u8; 2048]
         let at: u64 = 0
         std.Json.to_json(payload, mut pay_stack, mut at)
-        if at < 2 || pay_stack[0] != '{' || pay_stack[at - 1] != '}' {
-            fail .PayloadNotObject
-        }
+        validate_typed_payload(pay_stack[0..at])?
         sign_encoded_payload_into(header, pay_stack[0..at], key, mut out)?
         return
     }
@@ -343,9 +348,7 @@ priv fn sign_typed_large_into<T: std.Json>(
         std.Json.to_json(payload, mut s, mut at)
     }
     let v = pay_heap.view_of()
-    if v.len() < 2 || v[0] != '{' || v[v.len() - 1] != '}' {
-        fail .PayloadNotObject
-    }
+    validate_typed_payload(v)?
     sign_encoded_payload_into(header, v, key, mut out)?
 }
 
@@ -360,9 +363,7 @@ priv fn sign_typed_large_str<T: std.Json>(
         let pay_stack: [u8; 2048] = [0u8; 2048]
         let at: u64 = 0
         std.Json.to_json(payload, mut pay_stack, mut at)
-        if at < 2 || pay_stack[0] != '{' || pay_stack[at - 1] != '}' {
-            fail .PayloadNotObject
-        }
+        validate_typed_payload(pay_stack[0..at])?
         return sign_encoded_payload_str(header, pay_stack[0..at], key)?
     }
     let pay_heap = std.bytes.Bytes.zeroed(pay_len)
@@ -372,15 +373,15 @@ priv fn sign_typed_large_str<T: std.Json>(
         std.Json.to_json(payload, mut s, mut at)
     }
     let v = pay_heap.view_of()
-    if v.len() < 2 || v[0] != '{' || v[v.len() - 1] != '}' {
-        fail .PayloadNotObject
-    }
+    validate_typed_payload(v)?
     sign_encoded_payload_str(header, v, key)?
 }
 
 /// Appends a signed compact JWT for any `T: std.Json` object payload into `out`.
 ///
-/// Fails [[Error.PayloadNotObject]] if `payload` does not serialize to a JSON object.
+/// Fails [[Error.PayloadNotObject]] if `payload` does not serialize to a JSON object, and
+/// [[Error.InvalidJson]] / [[Error.DuplicateKey]] / [[Error.TokenTooLarge]] if its serialized
+/// form is not one strict RFC 8259 JSON object within [[Limits]]'s field bound.
 pub fn sign_typed_into<T: std.Json>(
     header: Header,
     payload: T,
@@ -392,25 +393,22 @@ pub fn sign_typed_into<T: std.Json>(
     let pay_len: u64 = 0
     std.Json.to_json(payload, mut pay_stack, mut pay_len)
     if pay_len <= 512 {
-        if pay_len < 2 || pay_stack[0] != '{' || pay_stack[pay_len - 1] != '}' {
-            fail .PayloadNotObject
-        }
+        validate_typed_payload(pay_stack[0..pay_len])?
         sign_encoded_payload_into(header, pay_stack[0..pay_len], key, mut out)?
     } else {
         sign_typed_large_into<T>(header, payload, pay_len, key, mut out)?
     }
 }
 
-/// Signs any `T: std.Json` object payload into a compact JWS JWT string.
+/// Signs any `T: std.Json` object payload into a compact JWS JWT string, validating its
+/// serialized form as one strict RFC 8259 JSON object with no duplicate top-level keys.
 pub fn sign_typed<T: std.Json>(header: Header, payload: T, key: SigningKey) -> str needs { crypto.Crypto } fails { Error } {
     check_signing_key(header, key)?
     let pay_stack: [u8; 512] = [0u8; 512]
     let pay_len: u64 = 0
     std.Json.to_json(payload, mut pay_stack, mut pay_len)
     if pay_len <= 512 {
-        if pay_len < 2 || pay_stack[0] != '{' || pay_stack[pay_len - 1] != '}' {
-            fail .PayloadNotObject
-        }
+        validate_typed_payload(pay_stack[0..pay_len])?
         sign_encoded_payload_str(header, pay_stack[0..pay_len], key)?
     } else {
         sign_typed_large_str<T>(header, payload, pay_len, key)?

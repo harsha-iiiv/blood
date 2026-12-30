@@ -906,6 +906,122 @@ test "fractional iat ceils defensively and malformed JSON numbers separate from 
     }
 }
 
+test "fractional NumericDate rounds from the exact decimal token" {
+    provide { crypto.Unaudited } {
+        let sk = jwt.SigningKey.hs256(make_hs256_secret())?
+        let vk = sk.verifying_key()?
+        let hdr = jwt.Header.new(.HS256)
+
+        // exp floors from the exact decimal: 1700000000.99999999 floors to 1700000000.
+        let exp_tok = jwt.sign_raw_payload(hdr, "{\"exp\":1700000000.99999999}", sk)?
+        expect_verify_err(exp_tok, vk, jwt.Validation.new(.HS256, 1_700_000_000), .Expired { exp: 1_700_000_000, now: 1_700_000_000 })
+        let exp_ok = jwt.verify_claims(exp_tok, vk, jwt.Validation.new(.HS256, 1_699_999_999))?
+        assert exp_ok.claims.exp == .Some(1_700_000_000)
+
+        // nbf ceils from the exact decimal: 1700000000.00000001 ceils to 1700000001.
+        let nbf_tok = jwt.sign_raw_payload(hdr, "{\"exp\":2000000000,\"nbf\":1700000000.00000001}", sk)?
+        expect_verify_err(nbf_tok, vk, jwt.Validation.new(.HS256, 1_700_000_000), .NotYetValid { nbf: 1_700_000_001, now: 1_700_000_000 })
+
+        // Underflowing positive/negative decimals still round away from zero.
+        let tiny_nbf_tok = jwt.sign_raw_payload(hdr, "{\"exp\":100,\"nbf\":1e-400}", sk)?
+        expect_verify_err(tiny_nbf_tok, vk, jwt.Validation.new(.HS256, 0), .NotYetValid { nbf: 1, now: 0 })
+        let tiny_neg_exp_tok = jwt.sign_raw_payload(hdr, "{\"exp\":-1e-400}", sk)?
+        expect_verify_err(tiny_neg_exp_tok, vk, jwt.Validation.new(.HS256, -1), .Expired { exp: -1, now: -1 })
+        let tiny_neg_nbf_tok = jwt.sign_raw_payload(hdr, "{\"exp\":100,\"nbf\":-1e-400}", sk)?
+        expect_verify_err(tiny_neg_nbf_tok, vk, jwt.Validation.new(.HS256, -1), .NotYetValid { nbf: 0, now: -1 })
+
+        // Exponents and decimal points combine before rounding.
+        let exp_shift_tok = jwt.sign_raw_payload(hdr, "{\"exp\":123.45e1}", sk)?
+        expect_verify_err(exp_shift_tok, vk, jwt.Validation.new(.HS256, 1234), .Expired { exp: 1234, now: 1234 })
+        let nbf_shift_tok = jwt.sign_raw_payload(hdr, "{\"exp\":2000000000,\"nbf\":123.45e1}", sk)?
+        expect_verify_err(nbf_shift_tok, vk, jwt.Validation.new(.HS256, 1234), .NotYetValid { nbf: 1235, now: 1234 })
+    }
+}
+
+test "NumericDate exponent and range boundaries use exact decimal arithmetic" {
+    provide { crypto.Unaudited } {
+        let sk = jwt.SigningKey.hs256(make_hs256_secret())?
+        let vk = sk.verifying_key()?
+        let hdr = jwt.Header.new(.HS256)
+        let max_exp: i64 = 9_007_199_254_740_991
+
+        // Exact 2^53 - 1 in exponent form is accepted.
+        let max_tok = jwt.sign_raw_payload(hdr, "{\"exp\":9.007199254740991e15}", sk)?
+        expect_verify_err(max_tok, vk, jwt.Validation.new(.HS256, max_exp), .Expired { exp: max_exp, now: max_exp })
+        let max_ok = jwt.verify_claims(max_tok, vk, jwt.Validation.new(.HS256, max_exp - 1))?
+        assert max_ok.claims.exp == .Some(max_exp)
+
+        // A fraction past 2^53 - 1 exceeds the range even though its floor is in range.
+        let over_exp_tok = jwt.sign_raw_payload(hdr, "{\"exp\":9007199254740991.4}", sk)?
+        expect_verify_err(over_exp_tok, vk, jwt.Validation.new(.HS256, 0), .InvalidClaimType { claim: .Exp })
+        let over_nbf_tok = jwt.sign_raw_payload(hdr, "{\"exp\":2000000000,\"nbf\":-9007199254740991.4}", sk)?
+        expect_verify_err(over_nbf_tok, vk, jwt.Validation.new(.HS256, 0), .InvalidClaimType { claim: .Nbf })
+        let over_shift_tok = jwt.sign_raw_payload(hdr, "{\"exp\":9.0071992547409915e15}", sk)?
+        expect_verify_err(over_shift_tok, vk, jwt.Validation.new(.HS256, 0), .InvalidClaimType { claim: .Exp })
+
+        // Leading zeros in the fraction and a huge negative exponent stay exact.
+        let tiny_exp_tok = jwt.sign_raw_payload(hdr, "{\"exp\":0.0000000000000000001e19}", sk)?
+        let tiny_ok = jwt.verify_claims(tiny_exp_tok, vk, jwt.Validation.new(.HS256, 0))?
+        assert tiny_ok.claims.exp == .Some(1)
+    }
+}
+
+/// A `std.Json` implementation that writes its raw string verbatim, used to prove typed signing
+/// validates the serialized bytes.
+priv struct RawJsonPayload {
+    pub raw: str
+}
+
+impl std.Json for RawJsonPayload {
+    fn to_json(v: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, v.raw)
+    }
+    fn from_json(_b: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        at = 0
+        fail std.json.Bad { at: 0, field: .None, expected: "RawJsonPayload", found: .End }
+    }
+    fn from_json_at(b: [u8], mut at: u64, _d: u64) -> Self fails { std.json.Bad } { std.Json.from_json(b, mut at)? }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "RawJsonPayload", found: .Missing }
+    }
+}
+
+test "sign_typed validates the serialized payload as one JSON object" {
+    provide { crypto.Unaudited } {
+        let sk = jwt.SigningKey.hs256(make_hs256_secret())?
+        let hdr = jwt.Header.new(.HS256)
+
+        let multi = try jwt.sign_typed(hdr, RawJsonPayload { raw: "{\"a\":1},{\"b\":2}" }, sk)
+        assert multi is .Err(.InvalidJson { segment: .Payload, .. })
+        let bad = try jwt.sign_typed(hdr, RawJsonPayload { raw: "{invalid}" }, sk)
+        assert bad is .Err(.InvalidJson { segment: .Payload, .. })
+        let dup = try jwt.sign_typed(hdr, RawJsonPayload { raw: "{\"exp\":1,\"exp\":9999999999}" }, sk)
+        assert dup == .Err(.DuplicateKey { segment: .Payload })
+        let non_obj = try jwt.sign_typed(hdr, RawJsonPayload { raw: "[]" }, sk)
+        assert non_obj == .Err(.PayloadNotObject)
+
+        // `sign_typed_into` validates the same way and leaves the caller's buffer untouched on failure.
+        let out = std.bytes.Bytes.new()
+        out.push_str("prefix:")
+        let into = try jwt.sign_typed_into(hdr, RawJsonPayload { raw: "{\"exp\":1,\"exp\":2}" }, sk, mut out)
+        assert into == .Err(.DuplicateKey { segment: .Payload })
+        assert out.to_str()? == "prefix:"
+
+        // The heap-fallback path (> 512 bytes) validates too.
+        let big_raw = "{\"a\":1}"
+        for _ in 0..600 { big_raw.push(" ") }
+        big_raw.push("{\"b\":2}")
+        let big = try jwt.sign_typed(hdr, RawJsonPayload { raw: big_raw }, sk)
+        assert big is .Err(.InvalidJson { segment: .Payload, .. })
+
+        // A valid object still signs and verifies.
+        let ok = jwt.sign_typed(hdr, RawJsonPayload { raw: "{\"exp\":2000000000}" }, sk)?
+        let vk = sk.verifying_key()?
+        let ok_claims = jwt.verify_claims(ok, vk, jwt.Validation.new(.HS256, 1_700_000_000))?
+        assert ok_claims.claims.exp == .Some(2_000_000_000)
+    }
+}
+
 test "forged signature with invalid payload base64 length fails InvalidSignature before payload decode" {
     provide { crypto.Unaudited } {
         let secret = make_hs256_secret()

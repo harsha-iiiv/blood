@@ -504,6 +504,103 @@ priv fn is_at_or_before_now(ts: i64, now: i64, leeway: u64) -> bool {
     diff <= leeway
 }
 
+/// Largest magnitude a fractional JSON `NumericDate` may carry (`2^53 - 1`).
+priv const NUMERIC_DATE_MAX: u64 = 9_007_199_254_740_991u64
+
+/// Virtual decimal digit `idx` of a number token, with the integer digits followed by the
+/// fraction digits.
+@inline
+priv fn numeric_digit(raw: [u8], int_start: u64, int_len: u64, frac_start: u64, idx: u64) -> u8 {
+    if idx < int_len { raw[int_start + idx] } else { raw[frac_start + idx - int_len] }
+}
+
+/// Rounds a validated RFC 8259 number token exactly (no f64 rounding): toward +infinity when
+/// `round_up` (`ceil` for `nbf`/`iat`), else toward -infinity (`floor` for `exp`). Fails
+/// [[Error.InvalidClaimType]] when the exact value exceeds ±(2^53 - 1).
+@cold
+priv fn numeric_date_from_decimal(raw: [u8], claim: ClaimName, round_up: bool) -> i64 fails { Error } {
+    let n: u64 = raw.len
+    let i: u64 = 0u64
+    let neg: bool = false
+    if i < n && raw[i] == '-' { neg = true; i += 1u64 }
+    let int_start: u64 = i
+    while i < n && raw[i] >= '0' && raw[i] <= '9' { i += 1u64 }
+    let int_len: u64 = i - int_start
+    let frac_start: u64 = i
+    let frac_len: u64 = 0u64
+    if i < n && raw[i] == '.' {
+        i += 1u64
+        frac_start = i
+        while i < n && raw[i] >= '0' && raw[i] <= '9' { i += 1u64 }
+        frac_len = i - frac_start
+    }
+    let exp10: i64 = 0i64
+    if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1u64
+        let exp_neg: bool = false
+        if i < n && raw[i] == '-' {
+            exp_neg = true
+            i += 1u64
+        } else if i < n && raw[i] == '+' {
+            i += 1u64
+        }
+        let limit: i64 = n.to_i64() + 64i64
+        let mag: i64 = 0i64
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            if mag < limit {
+                mag = mag * 10i64 + (raw[i] - '0').to_i64()
+                if mag > limit { mag = limit }
+            }
+            i += 1u64
+        }
+        exp10 = if exp_neg { -mag } else { mag }
+    }
+    let total: u64 = int_len + frac_len
+    let first: u64 = 0u64
+    while first < total && numeric_digit(raw, int_start, int_len, frac_start, first) == '0' {
+        first += 1u64
+    }
+    if first == total { return 0i64 }
+    let scale: i64 = exp10 - frac_len.to_i64()
+    let int_sig_len: i64 = (total - first).to_i64() + scale
+    if int_sig_len <= 0i64 {
+        if round_up {
+            if neg { return 0i64 }
+            return 1i64
+        }
+        if neg { return -1i64 }
+        return 0i64
+    }
+    if int_sig_len > 16i64 { fail .InvalidClaimType { claim } }
+    let want: u64 = int_sig_len.to_u64()
+    let int_part: u64 = 0u64
+    for k in 0u64..want {
+        let pos: u64 = first + k
+        let c: u8 = if pos < total { numeric_digit(raw, int_start, int_len, frac_start, pos) } else { '0' }
+        int_part = int_part * 10u64 + (c - '0').to_u64()
+    }
+    let has_frac: bool = false
+    let j: u64 = first + want
+    while j < total {
+        if numeric_digit(raw, int_start, int_len, frac_start, j) != '0' {
+            has_frac = true
+            break
+        }
+        j += 1u64
+    }
+    if int_part > NUMERIC_DATE_MAX || (int_part == NUMERIC_DATE_MAX && has_frac) {
+        fail .InvalidClaimType { claim }
+    }
+    let magnitude: i64 = int_part.to_i64()
+    if neg {
+        if !round_up && has_frac { -(magnitude + 1i64) } else { -magnitude }
+    } else if round_up && has_frac {
+        magnitude + 1i64
+    } else {
+        magnitude
+    }
+}
+
 @cold
 priv fn read_numeric_date_float_slow(
     mut p: std.json.Pull,
@@ -512,22 +609,12 @@ priv fn read_numeric_date_float_slow(
     round_up: bool,
 ) -> i64 fails { Error, std.json.Bad } {
     if p.offset() != raw_start { fail .InvalidClaimType { claim } }
-    let parsed_f64: Option<f64> = try { .Some(p.read_f64()?) } catch { std.json.Bad { .. } => .None }
-    let .Some(fv) = parsed_f64 else {
-        // Distinguish malformed RFC 8259 JSON number syntax from a valid out-of-range JSON number
-        // (e.g., `1e400`): `skip_value` validates strict RFC 8259 syntax without f64 range limits.
-        p.skip_value()?
-        fail .InvalidClaimType { claim }
-    }
-    if !fv.is_finite() || fv < -9007199254740991.0 || fv > 9007199254740991.0 {
-        fail .InvalidClaimType { claim }
-    }
-    let adjusted = if round_up { fv.ceil() } else { fv.floor() }
-    adjusted.to_i64()
+    let raw: [u8] = p.read_raw()?
+    numeric_date_from_decimal(raw, claim, round_up)?
 }
 
 /// Reads an RFC 7519 §2 `NumericDate` from `p` (integer `i64` fast path, with outlined cold
-/// floating-point fallback using `round_up = false` (`floor`) for `exp` and `round_up = true`
+/// exact-decimal fallback using `round_up = false` (`floor`) for `exp` and `round_up = true`
 /// (`ceil`) for `nbf`/`iat` so fractional timestamps never weaken temporal bounds).
 priv fn read_numeric_date(
     mut p: std.json.Pull,
